@@ -1,0 +1,14 @@
+.git
+.github
+.env
+.env.*
+!.env.example
+node_modules
+dist
+dist-api
+coverage
+playwright-report
+test-results
+.DS_Store
+deploy/terraform/.terraform
+deploy/terraform/*.tfstate*

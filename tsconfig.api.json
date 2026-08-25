@@ -1,0 +1,21 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "lib": ["ES2022"],
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "forceConsistentCasingInFileNames": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "resolveJsonModule": true,
+    "outDir": "dist-api",
+    "rootDir": "apps/api/src",
+    "sourceMap": true,
+    "declaration": true,
+    "types": ["node", "vitest/globals"]
+  },
+  "include": ["apps/api/src/**/*.ts"],
+  "exclude": ["apps/api/src/**/*.test.ts"]
+}

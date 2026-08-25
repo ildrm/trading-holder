@@ -1,0 +1,118 @@
+name: Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Deployment environment
+        type: choice
+        options: [staging, production]
+        required: true
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    environment: ${{ inputs.environment }}
+    env:
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
+      TF_VAR_environment: ${{ inputs.environment }}
+      TF_VAR_aws_region: ${{ vars.AWS_REGION }}
+      TF_VAR_domain_name: ${{ vars.DOMAIN_NAME }}
+      TF_VAR_certificate_arn: ${{ secrets.CERTIFICATE_ARN }}
+      TF_VAR_route53_zone_id: ${{ vars.ROUTE53_ZONE_ID }}
+      TF_VAR_webhook_allowed_hosts: ${{ vars.WEBHOOK_ALLOWED_HOSTS }}
+      TF_VAR_alarm_notification_arn: ${{ vars.ALARM_NOTIFICATION_ARN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+          terraform_wrapper: false
+      - name: Check Terraform formatting
+        working-directory: deploy/terraform
+        run: terraform fmt -check -recursive
+      - name: Initialize Terraform state
+        working-directory: deploy/terraform
+        run: >-
+          terraform init
+          -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}"
+          -backend-config="key=madar/${{ inputs.environment }}/terraform.tfstate"
+          -backend-config="region=${{ vars.AWS_REGION }}"
+      - name: Validate Terraform configuration
+        working-directory: deploy/terraform
+        run: terraform validate
+      - name: Bootstrap container repositories
+        working-directory: deploy/terraform
+        env:
+          TF_VAR_api_image: bootstrap.invalid/madar-api:bootstrap
+          TF_VAR_web_image: bootstrap.invalid/madar-web:bootstrap
+        run: terraform apply -auto-approve -target=aws_ecr_repository.api -target=aws_ecr_repository.web
+      - id: ecr
+        name: Resolve repository URLs
+        working-directory: deploy/terraform
+        run: |
+          echo "api=$(terraform output -raw api_repository_url)" >> "$GITHUB_OUTPUT"
+          echo "web=$(terraform output -raw web_repository_url)" >> "$GITHUB_OUTPUT"
+      - uses: aws-actions/amazon-ecr-login@v2
+      - name: Build and push immutable images
+        env:
+          API_REPOSITORY: ${{ steps.ecr.outputs.api }}
+          WEB_REPOSITORY: ${{ steps.ecr.outputs.web }}
+        run: |
+          docker build --file deploy/api.Dockerfile --tag "$API_REPOSITORY:${GITHUB_SHA}" .
+          docker build --file deploy/web.Dockerfile --tag "$WEB_REPOSITORY:${GITHUB_SHA}" .
+          docker push "$API_REPOSITORY:${GITHUB_SHA}"
+          docker push "$WEB_REPOSITORY:${GITHUB_SHA}"
+      - name: Plan infrastructure and task definitions
+        working-directory: deploy/terraform
+        env:
+          TF_VAR_api_image: ${{ steps.ecr.outputs.api }}:${{ github.sha }}
+          TF_VAR_web_image: ${{ steps.ecr.outputs.web }}:${{ github.sha }}
+        run: terraform plan -out=release.tfplan
+      - name: Apply infrastructure and task definitions
+        working-directory: deploy/terraform
+        run: terraform apply -auto-approve release.tfplan
+      - id: migration
+        name: Run the release migration task
+        working-directory: deploy/terraform
+        run: |
+          CLUSTER=$(terraform output -raw ecs_cluster_name)
+          TASK_DEFINITION=$(terraform output -raw migrate_task_definition_arn)
+          SUBNETS=$(terraform output -json private_subnet_ids | jq -r 'join(",")')
+          SECURITY_GROUP=$(terraform output -raw ecs_security_group_id)
+          TASK_ARN=$(aws ecs run-task \
+            --cluster "$CLUSTER" \
+            --task-definition "$TASK_DEFINITION" \
+            --launch-type FARGATE \
+            --network-configuration "awsvpcConfiguration={subnets=[$SUBNETS],securityGroups=[$SECURITY_GROUP],assignPublicIp=DISABLED}" \
+            --query 'tasks[0].taskArn' --output text)
+          test "$TASK_ARN" != "None"
+          aws ecs wait tasks-stopped --cluster "$CLUSTER" --tasks "$TASK_ARN"
+          EXIT_CODE=$(aws ecs describe-tasks --cluster "$CLUSTER" --tasks "$TASK_ARN" --query 'tasks[0].containers[0].exitCode' --output text)
+          test "$EXIT_CODE" = "0"
+      - name: Promote task definitions after migration
+        working-directory: deploy/terraform
+        run: |
+          CLUSTER=$(terraform output -raw ecs_cluster_name)
+          API_TASK=$(terraform output -raw api_task_definition_arn)
+          WORKER_TASK=$(terraform output -raw worker_task_definition_arn)
+          WEB_TASK=$(terraform output -raw web_task_definition_arn)
+          aws ecs update-service --cluster "$CLUSTER" --service api --task-definition "$API_TASK" --force-new-deployment >/dev/null
+          aws ecs update-service --cluster "$CLUSTER" --service worker --task-definition "$WORKER_TASK" --force-new-deployment >/dev/null
+          aws ecs update-service --cluster "$CLUSTER" --service web --task-definition "$WEB_TASK" --force-new-deployment >/dev/null
+          aws ecs wait services-stable --cluster "$CLUSTER" --services api worker web
+      - name: Verify production health
+        run: curl --fail --show-error --retry 12 --retry-delay 10 "https://${{ vars.DOMAIN_NAME }}/health/ready"

@@ -1,0 +1,100 @@
+name: Continuous Integration
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17.6-alpine
+        env:
+          POSTGRES_DB: madar
+          POSTGRES_USER: madar_owner
+          POSTGRES_PASSWORD: ci-owner-password-change-me
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U madar_owner -d madar"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      NODE_ENV: test
+      API_HOST: 127.0.0.1
+      API_PORT: 4000
+      APP_ORIGIN: http://127.0.0.1:4173
+      TRUST_PROXY: "false"
+      LOG_LEVEL: silent
+      OPENAPI_ENABLED: "false"
+      DATABASE_ADMIN_URL: postgresql://madar_owner:ci-owner-password-change-me@127.0.0.1:5432/madar
+      DATABASE_URL: postgresql://madar_app:ci-app-password-change-me@127.0.0.1:5432/madar
+      DATABASE_APP_USER: madar_app
+      DATABASE_APP_PASSWORD: ci-app-password-change-me
+      DATABASE_SSL: "false"
+      PASSWORD_PEPPER: ci-password-pepper-at-least-32-characters
+      DATA_ENCRYPTION_KEY: MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
+      METRICS_BEARER_TOKEN: ci-metrics-token-at-least-24
+      BOOTSTRAP_ORGANIZATION_NAME: Madar CI
+      BOOTSTRAP_ORGANIZATION_SLUG: madar-dev
+      BOOTSTRAP_ADMIN_NAME: CI Administrator
+      BOOTSTRAP_ADMIN_EMAIL: admin@example.test
+      BOOTSTRAP_ADMIN_PASSWORD: CI-Admin-Password-Change-Me-32
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.22.0
+          cache: pnpm
+      - run: corepack enable
+      - run: pnpm install --frozen-lockfile
+      - name: Audit production dependencies
+        run: pnpm audit --prod --audit-level high
+      - run: pnpm lint
+      - run: pnpm typecheck
+      - run: pnpm test:coverage
+      - run: pnpm build
+      - run: pnpm db:migrate
+      - run: pnpm db:seed
+      - name: Run API smoke test
+        run: |
+          node dist-api/server.js > "$RUNNER_TEMP/madar-api.log" 2>&1 &
+          API_PID=$!
+          trap 'kill "$API_PID"' EXIT
+          for attempt in {1..30}; do
+            if curl --fail --silent http://127.0.0.1:4000/health/ready >/dev/null; then break; fi
+            sleep 1
+          done
+          node scripts/api-smoke.mjs
+      - run: pnpm db:check
+      - run: docker build --file deploy/api.Dockerfile --tag madar-api:${{ github.sha }} .
+      - run: docker build --file deploy/web.Dockerfile --tag madar-web:${{ github.sha }} .
+      - name: Upload coverage
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: coverage
+          if-no-files-found: error
+
+  terraform:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.9.8
+      - name: Check Terraform formatting
+        working-directory: deploy/terraform
+        run: terraform fmt -check -recursive
+      - name: Initialize Terraform providers
+        working-directory: deploy/terraform
+        run: terraform init -backend=false
+      - name: Validate Terraform configuration
+        working-directory: deploy/terraform
+        run: terraform validate
